@@ -760,6 +760,188 @@ function persistPrepareForInitiativeBonuses() {
  */
 const processedCombatTurns = new Set();
 
+/* ============================================================
+ * COMBAT FATIGUE
+ * ============================================================
+ * At the start of each round, when the Choose Action Options control
+ * combatant becomes active, check each eligible combatant once.
+ * Fatigue Chance = max(1, (elapsed rounds - Condition SI * 4) *
+ *                         max(1, 10 - Condition SI)).
+ * The actor flag stores per-combat check/reset state so a refresh or
+ * duplicate updateCombat event cannot repeat a check in the same round.
+ */
+const COMBAT_FATIGUE_FLAG = "combatFatigueState";
+const COMBAT_FATIGUE_NAME = "Combat Fatigue";
+const processedFatigueChecks = new Set();
+
+function getConditionMasteryLevel(actor) {
+    const condition = actor?.items?.find(item =>
+        item.type === "skill" && item.name?.trim().toLowerCase() === "condition"
+    );
+    if (!condition) return null;
+
+    const system = condition.system ?? {};
+    const candidates = [
+        system.masteryLevel,
+        system.ml,
+        system.mastery,
+        system.skillMasteryLevel,
+        system.baseMasteryLevel
+    ];
+    for (const value of candidates) {
+        const number = Number(value);
+        if (value !== undefined && value !== null && value !== "" && Number.isFinite(number)) {
+            return number;
+        }
+    }
+    return null;
+}
+
+function getFatigueLevel(injury) {
+    const raw = injury?.system?.il ?? injury?.system?.injuryLevel ?? injury?.system?.level;
+    if (typeof raw === "number") return Math.max(0, Math.floor(raw));
+    const match = String(raw ?? "").match(/(?:M|S|G)?\s*(\d+)/i);
+    return match ? Math.max(0, Number(match[1])) : 0;
+}
+
+function findCombatFatigueInjury(actor) {
+    return actor?.items?.find(item =>
+        item.type === "injury" && item.name?.trim().toLowerCase() === COMBAT_FATIGUE_NAME.toLowerCase()
+    ) ?? null;
+}
+
+async function recordCombatFatigue(actor, combat, round, newLevel) {
+    const existing = findCombatFatigueInjury(actor);
+    const notes = `Acquired on round ${round}`;
+    if (existing) {
+        const system = existing.system ?? {};
+        // HarnMaster system versions may expose the injury level under
+        // different field names. Update the known aliases so the sheet's IL
+        // control receives the value it actually reads.
+        const updates = { _id: existing.id, "system.il": String(newLevel), "system.injuryLevel": String(newLevel), "system.level": String(newLevel), "system.hr": 0, "system.notes": notes };
+        await actor.updateEmbeddedDocuments("Item", [updates]);
+        const refreshed = actor.items?.get?.(existing.id) ?? actor.items?.find?.(item => item.id === existing.id);
+        const storedLevel = getFatigueLevel(refreshed);
+        if (storedLevel !== newLevel) {
+            console.warn(`${MODULE_ID} | Combat Fatigue IL field did not retain ${newLevel}; inspect the HarnMaster injury schema.`, {
+                itemId: existing.id,
+                system: refreshed?.system
+            });
+        }
+    } else {
+        // Clone an existing injury to preserve the exact schema used by the
+        // installed HarnMaster system, then populate all common IL field aliases.
+        const template = actor.items?.find(item => item.type === "injury") ??
+            game.actors?.find(candidate => candidate.items?.some(item => item.type === "injury"))?.items?.find(item => item.type === "injury");
+        let itemData = template?.toObject?.() ?? { name: COMBAT_FATIGUE_NAME, type: "injury", system: {} };
+        delete itemData._id;
+        delete itemData.folder;
+        delete itemData.sort;
+        itemData.name = COMBAT_FATIGUE_NAME;
+        itemData.type = "injury";
+        itemData.system = foundry.utils.deepClone(itemData.system ?? {});
+        itemData.system.il = String(newLevel);
+        itemData.system.injuryLevel = String(newLevel);
+        itemData.system.level = String(newLevel);
+        itemData.system.hr = 0;
+        itemData.system.notes = notes;
+        if (Object.prototype.hasOwnProperty.call(itemData.system, "location")) itemData.system.location = COMBAT_FATIGUE_NAME;
+        if (Object.prototype.hasOwnProperty.call(itemData.system, "aspect")) itemData.system.aspect = "B";
+        const [created] = await actor.createEmbeddedDocuments("Item", [itemData]);
+        const storedLevel = getFatigueLevel(created);
+        if (storedLevel !== newLevel) {
+            console.warn(`${MODULE_ID} | Combat Fatigue IL field did not retain ${newLevel}; inspect the HarnMaster injury schema.`, {
+                itemId: created?.id,
+                system: created?.system
+            });
+        }
+    }
+
+    const previousState = actor.getFlag(MODULE_ID, COMBAT_FATIGUE_FLAG) ?? {};
+    await actor.setFlag(MODULE_ID, COMBAT_FATIGUE_FLAG, {
+        combatId: combat.id,
+        lastCheckedRound: round,
+        lastAcquiredRound: round,
+        fatigueLevel: newLevel,
+        updatedAt: Date.now()
+    });
+
+}
+
+async function checkCombatFatigue(combat) {
+    if (!game?.user?.isGM || !combat?.started) return;
+    const round = Math.max(1, Number(combat.round ?? 1));
+    for (const combatant of combat.combatants ?? []) {
+        const actor = combatant.actor;
+        if (!actor || combatant.defeated || isActionOptionControlActor(actor)) continue;
+        const tokenKey = actor.uuid ?? combatant.id;
+        const checkKey = `${combat.id}:${round}:${tokenKey}`;
+        if (processedFatigueChecks.has(checkKey)) continue;
+
+        const stored = actor.getFlag(MODULE_ID, COMBAT_FATIGUE_FLAG) ?? {};
+        if (stored.combatId === combat.id && Number(stored.lastCheckedRound) === round) {
+            processedFatigueChecks.add(checkKey);
+            continue;
+        }
+
+        const conditionML = getConditionMasteryLevel(actor);
+        if (conditionML === null) {
+            console.warn(`${MODULE_ID} | Combat Fatigue skipped for ${actor.name}: Condition skill ML could not be read.`);
+            processedFatigueChecks.add(checkKey);
+            await actor.setFlag(MODULE_ID, COMBAT_FATIGUE_FLAG, {
+                ...stored, combatId: combat.id, lastCheckedRound: round
+            });
+            await ChatMessage.create({
+                content: `<div class="hm-action-turn-result"><h3>Combat Fatigue Check</h3><p><strong>${escapeChatHTML(actor.name)}</strong>: check skipped because the Condition skill ML could not be read.</p></div>`,
+                speaker: ChatMessage.getSpeaker({ actor })
+            });
+            continue;
+        }
+
+        const conditionSI = Math.max(0, Math.floor(conditionML / 10));
+        const increment = Math.max(1, 10 - conditionSI);
+        const conditionModifier = conditionSI * 4;
+        const elapsedRounds = stored.combatId === combat.id && Number(stored.lastAcquiredRound) > 0
+            ? Math.max(1, round - Number(stored.lastAcquiredRound))
+            : round;
+        const chance = Math.max(1, (elapsedRounds - conditionModifier) * increment);
+        const roll = Math.floor(Math.random() * 100) + 1;
+
+        processedFatigueChecks.add(checkKey);
+        await actor.setFlag(MODULE_ID, COMBAT_FATIGUE_FLAG, {
+            combatId: combat.id,
+            lastCheckedRound: round,
+            lastAcquiredRound: stored.combatId === combat.id ? Number(stored.lastAcquiredRound ?? 0) : 0,
+            fatigueLevel: getFatigueLevel(findCombatFatigueInjury(actor)),
+            lastChance: chance,
+            lastRoll: roll,
+            updatedAt: Date.now()
+        });
+
+        console.log(`${MODULE_ID} | Combat Fatigue check`, { actor: actor.name, round, conditionML, conditionSI, elapsedRounds, increment, conditionModifier, chance, roll });
+        let resultText;
+        let fatigueLevelText = "";
+        if (roll <= chance) {
+            const currentLevel = getFatigueLevel(findCombatFatigueInjury(actor));
+            const newLevel = currentLevel + 1;
+            await recordCombatFatigue(actor, combat, round, newLevel);
+            resultText = `<strong>Fatigue acquired!</strong> Combat Fatigue is now level <strong>${newLevel}</strong>.`;
+            fatigueLevelText = `<p>Recorded in Injuries as Combat Fatigue, IL ${newLevel}; notes: Acquired on round ${round}.</p>`;
+        } else {
+            resultText = "No fatigue acquired.";
+        }
+        const lastFatigueRound = stored.combatId === combat.id
+            ? Math.max(0, Number(stored.lastAcquiredRound ?? 0))
+            : 0;
+        const fatigueRounds = round - lastFatigueRound;
+        await ChatMessage.create({
+            content: `<div class="hm-action-turn-result"><h3>Combat Fatigue Check — Round ${round}</h3><p><strong>${escapeChatHTML(actor.name)}</strong></p><p>Fatigue Chance: ${round} (Combat Round) - ${lastFatigueRound} (Round number of last fatigue) - ${conditionModifier} (Condition Modifier) = ${fatigueRounds - conditionModifier} × ${increment} (Fatigue Increment) = ${chance}% (minimum 1%)</p><p>1d100 Roll: ${roll}</p><p>${resultText}</p>${fatigueLevelText}</div>`,
+            speaker: ChatMessage.getSpeaker({ actor })
+        });
+    }
+}
+
+
 /*
  * Cached reference to HarnMaster's DiceHM3 class.
  *
@@ -3777,6 +3959,12 @@ async function processActionOptionTurn(
      * intentionally survive the round boundary until an Initiative test succeeds. */
     if (!combatantOverride && isChooseActionOptionsActor(actor)) {
         try {
+            await checkCombatFatigue(combat);
+        } catch (error) {
+            console.error(`${MODULE_ID} | Combat Fatigue checks failed`, error);
+            ui.notifications?.error?.("HarnMaster Action Options could not complete Combat Fatigue checks. See the console for details.");
+        }
+        try {
             const clearedSelectionCount = hiddenActionSelections.size;
             hiddenActionSelections.clear();
             const removedConcealedCount = await removeAllConcealedActionMarkers(canvas?.scene);
@@ -4038,6 +4226,9 @@ async function cleanupCombatMarkers(combat) {
             processedCombatTurns.delete(key);
         }
     }
+    for (const key of [...processedFatigueChecks]) {
+        if (key.startsWith(`${combat?.id}:`)) processedFatigueChecks.delete(key);
+    }
 
     try {
         const removedConcealed = await removeAllConcealedActionMarkers(scene);
@@ -4162,7 +4353,7 @@ function getActionOptionsAllowedForCurrentContext() {
         currentActorName === CHOOSE_FAILED_ACTION_OPTION_ACTOR_NAME
     ) {
         return new Set([
-            "rest", "pass", "walk", "rise", "grope", "reload", "prepare-for-initiative",
+            "rest", "pass", "walk", "rise", "grope", "reload", "esoteric-attack", "prepare-for-initiative",
             "mounted-rest", "mounted-pass", "mount-dismount", "mounted-walk", "mounted-reload"
         ]);
     }
@@ -4866,165 +5057,137 @@ Hooks.on("canvasReady", async () => {
 
 
 /* ============================================================
- * COMBAT TRACKER ACTION OPTION BUTTON
- * ============================================================ */
+ * COMBAT TRACKER ACTION OPTION GRAPHICS
+ * ============================================================
+ * Show the same marker artwork used on the Scene immediately to the
+ * left of the Initiative field. The ordinary action buttons below the
+ * combatant name are left untouched.
+ */
 
-Hooks.on(
-    "renderCombatTracker",
-    (
-        app,
-        html
-    ) => {
+function getCombatTrackerMarkerImages(tokenUuid) {
+    const scene = canvas?.scene;
+    if (!scene || !tokenUuid) return [];
 
-        /*
-         * Foundry VTT 14 supplies a native HTMLElement here.
-         * Do not use jQuery methods such as html.find().
-         */
-        const combatTracker =
-            html?.querySelectorAll
-                ? html
-                : html?.[0];
+    // Only show Action Option graphics in the combat tracker. Missile weapon
+    // loaded/unloaded status and Missed Initiative markers remain on the Scene
+    // and are deliberately excluded from this display.
+    const markers = scene.tiles.filter(tile => {
+        const concealed = tile.getFlag(MODULE_ID, CONCEALED_MARKER_FLAG);
+        const revealed = tile.getFlag(MODULE_ID, REVEALED_ACTION_OPTION_FLAG);
+        return [concealed, revealed].some(flag => flag?.tokenUuid === tokenUuid);
+    });
 
-        if (!combatTracker) {
-            return;
-        }
-
-        const combatants =
-            combatTracker.querySelectorAll(
-                ".combatant"
-            );
-
-        const combat =
-            game.combat;
-
-        if (!combat) {
-            return;
-        }
-
-        for (const element of combatants) {
-
-            if (
-                element.querySelector(
-                    ".hm-action-option-button"
-                )
-            ) {
-                continue;
-            }
-
-            const combatantId =
-                element.dataset?.combatantId;
-
-            if (!combatantId) {
-                continue;
-            }
-
-            const combatant =
-                combat.combatants?.get(
-                    combatantId
-                );
-
-            if (!combatant) {
-                continue;
-            }
-
-            const actor =
-                combatant.actor;
-
-            if (!actor) {
-                continue;
-            }
-
-            const tokenDocument =
-                combatant.token;
-
-            const token =
-                tokenDocument?.object ??
-                tokenDocument;
-
-            if (!token) {
-                continue;
-            }
-
-            if (
-                !userOwnsCharacter(
-                    actor
-                )
-            ) {
-                continue;
-            }
-
-            const button =
-                document.createElement(
-                    "a"
-                );
-
-            button.className =
-                "hm-action-option-button";
-
-            button.title =
-                "Choose Action Option";
-
-            button.innerHTML =
-                '<i class="fas fa-question"></i>';
-
-            button.style.cursor =
-                "pointer";
-
-            button.addEventListener(
-                "click",
-                async event => {
-                    event.preventDefault();
-                    event.stopPropagation();
-
-                    try {
-                        if (
-                            token?.control
-                        ) {
-                            token.control({
-                                releaseOthers:
-                                    true
-                            });
-                        }
-
-                        await openActionOptionDialog();
-                    }
-                    catch (error) {
-                        console.error(
-                            `${MODULE_ID} | Could not open Action Option dialog from Combat Tracker`,
-                            error
-                        );
-
-                        ui.notifications.error(
-                            error?.message ??
-                            "Unable to open the Action Option dialog."
-                        );
-                    }
-                }
-            );
-
-            const nameElement =
-                element.querySelector(
-                    ".token-name"
-                ) ??
-                element.querySelector(
-                    ".name"
-                ) ??
-                element.firstElementChild;
-
-            if (nameElement) {
-                nameElement.after(
-                    button
-                );
-            }
-            else {
-                element.appendChild(
-                    button
-                );
-            }
-        }
+    // Prefer currently revealed Action Option graphics. Otherwise show the
+    // concealed Action Option marker for this token.
+    const revealed = markers.filter(tile =>
+        tile.getFlag(MODULE_ID, REVEALED_ACTION_OPTION_FLAG)?.tokenUuid === tokenUuid
+    );
+    if (revealed.length) {
+        return revealed.map(tile => ({
+            src: tile.texture?.src,
+            title: getActionOptionTooltipText(tile)
+        })).filter(image => image.src);
     }
-);
 
+    const concealed = markers.find(tile =>
+        tile.getFlag(MODULE_ID, CONCEALED_MARKER_FLAG)?.tokenUuid === tokenUuid
+    );
+    if (concealed) {
+        return [{
+            src: concealed.texture?.src || CONCEALED_MARKER_IMAGE,
+            title: getActionOptionTooltipText(concealed)
+        }];
+    }
+
+    return [];
+}
+
+function refreshActionOptionCombatTracker() {
+    const tracker = ui?.combat;
+    if (!tracker?.rendered) return;
+    tracker.render(false);
+}
+
+Hooks.on("renderCombatTracker", (app, html) => {
+    const root = html?.querySelectorAll ? html : html?.[0];
+    if (!root) return;
+
+    const combat = game.combat;
+    if (!combat) return;
+
+    for (const element of root.querySelectorAll(".combatant")) {
+        // Remove any previously rendered copy if this tracker row is being
+        // refreshed, then rebuild from the current Scene marker documents.
+        element.querySelector(".hm-action-option-graphics")?.remove();
+        element.querySelector(".hm-action-option-button")?.remove();
+
+        const combatantId = element.dataset?.combatantId;
+        const combatant = combatantId ? combat.combatants?.get(combatantId) : null;
+        const tokenDocument = combatant?.token;
+        if (!tokenDocument) continue;
+
+        const tokenUuid = tokenDocument.uuid;
+        const images = getCombatTrackerMarkerImages(tokenUuid);
+        if (!images.length) continue;
+
+        // Foundry v14 commonly uses .token-initiative. Fall back to the
+        // initiative input's parent for system/theme markup variations.
+        const initiativeElement =
+            element.querySelector(".token-initiative") ??
+            element.querySelector("input[name='initiative']")?.parentElement ??
+            element.querySelector(".initiative");
+        if (!initiativeElement?.parentElement) continue;
+
+        const strip = document.createElement("span");
+        strip.className = "hm-action-option-graphics";
+        strip.setAttribute("aria-label", "Action Option status");
+        Object.assign(strip.style, {
+            display: "inline-flex",
+            flex: "0 0 auto",
+            alignItems: "center",
+            justifyContent: "flex-end",
+            gap: "2px",
+            marginRight: "4px",
+            maxWidth: "96px",
+            verticalAlign: "middle",
+            overflow: "hidden"
+        });
+
+        for (const marker of images) {
+            const img = document.createElement("img");
+            img.src = marker.src;
+            img.alt = marker.title || "Action Option";
+            img.title = marker.title || "Action Option";
+            Object.assign(img.style, {
+                display: "block",
+                width: "18px",
+                height: "18px",
+                maxWidth: "18px",
+                maxHeight: "18px",
+                objectFit: "contain",
+                flex: "0 0 18px"
+            });
+            strip.appendChild(img);
+        }
+
+        initiativeElement.parentElement.insertBefore(strip, initiativeElement);
+    }
+});
+
+// Keep the tracker artwork current when marker Tiles are created, changed,
+// or removed by the Action Option workflow.
+for (const hookName of ["createTile", "updateTile", "deleteTile"]) {
+    Hooks.on(hookName, document => {
+        const tile = document?.document ?? document;
+        const hasActionOptionFlag = Boolean(
+            tile?.getFlag?.(MODULE_ID, CONCEALED_MARKER_FLAG) ||
+            tile?.getFlag?.(MODULE_ID, REVEALED_ACTION_OPTION_FLAG)
+        );
+        if (hasActionOptionFlag) {
+            setTimeout(() => refreshActionOptionCombatTracker(), 0);
+        }
+    });
+}
 
 /* ============================================================
  * READY
