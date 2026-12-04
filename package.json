@@ -1,6 +1,6 @@
 {
   "name": "harnmaster-action-options",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Action Option management for HarnMaster combat in Foundry Virtual Tabletop.",
   "author": "Joseph Wilkinson",
   "license": "MIT",
