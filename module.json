@@ -2,11 +2,11 @@
   "id": "harnmaster-action-options",
   "title": "HarnMaster Action Options",
   "description": "Action Option management for HarnMaster combat in Foundry Virtual Tabletop.",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "socket": true,
   "compatibility": {
     "minimum": "14",
-    "verified": "14.369"
+    "verified": "14.371"
   },
   "authors": [
     {
@@ -15,7 +15,7 @@
   ],
   "url": "https://github.com/Wink8008/HarnMaster-Action-Options",
   "manifest": "https://raw.githubusercontent.com/Wink8008/HarnMaster-Action-Options/master/module.json",
-  "download": "https://github.com/Wink8008/HarnMaster-Action-Options/releases/download/0.2.0/harnmaster-action-options.zip",
+  "download": "https://github.com/Wink8008/HarnMaster-Action-Options/releases/download/0.2.1/harnmaster-action-options.zip",
   "esmodules": [
     "scripts/action-options.js"
   ]
