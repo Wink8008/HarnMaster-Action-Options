@@ -1,5 +1,53 @@
 const MODULE_ID = "harnmaster-action-options";
 
+const LOSE_ACTION_ON_FAILED_INITIATIVE_SETTING = "loseActionOnFailedInitiative";
+const FATIGUE_TESTING_SETTING = "fatigueTesting";
+
+function fatigueTestingEnabled() {
+    try {
+        return game.settings.get(MODULE_ID, FATIGUE_TESTING_SETTING) !== false;
+    } catch (_) {
+        return true;
+    }
+}
+
+function loseActionOnFailedInitiativeEnabled() {
+    try {
+        return game.settings.get(MODULE_ID, LOSE_ACTION_ON_FAILED_INITIATIVE_SETTING) !== false;
+    } catch (_) {
+        return true;
+    }
+}
+
+Hooks.once("init", () => {
+    game.settings.register(MODULE_ID, FATIGUE_TESTING_SETTING, {
+        name: "Fatigue Testing",
+        hint: "When enabled, automatically perform Combat Fatigue checks at the beginning of each round during the Choose Action Options turn.",
+        scope: "world",
+        config: true,
+        type: Boolean,
+        default: true,
+        restricted: true
+    });
+
+    game.settings.register(MODULE_ID, LOSE_ACTION_ON_FAILED_INITIATIVE_SETTING, {
+        name: "Lose Action on Failed Initiative",
+        hint: "When enabled, Initiative is tested during the Choose Failed Action Options phase and failed Initiative restricts the character's actions.",
+        scope: "world",
+        config: true,
+        type: Boolean,
+        default: true,
+        restricted: true,
+        onChange: async (enabled) => {
+            if (enabled) return;
+            // When disabled, remove only this module's Missed Initiative scene markers.
+            try { await removeAllMissedInitiativeMarkers(canvas?.scene); }
+            catch (error) { console.error(`${MODULE_ID} | Could not clear Missed Initiative markers after setting change`, error); }
+            refreshActionOptionCombatTracker();
+        }
+    });
+});
+
 /* Previous token coordinates captured before a document update. */
 const actionOptionTokenPreviousPositions = new Map();
 
@@ -3958,11 +4006,13 @@ async function processActionOptionTurn(
     /* The control combatant begins each round. Missed Initiative streaks
      * intentionally survive the round boundary until an Initiative test succeeds. */
     if (!combatantOverride && isChooseActionOptionsActor(actor)) {
-        try {
-            await checkCombatFatigue(combat);
-        } catch (error) {
-            console.error(`${MODULE_ID} | Combat Fatigue checks failed`, error);
-            ui.notifications?.error?.("HarnMaster Action Options could not complete Combat Fatigue checks. See the console for details.");
+        if (fatigueTestingEnabled()) {
+            try {
+                await checkCombatFatigue(combat);
+            } catch (error) {
+                console.error(`${MODULE_ID} | Combat Fatigue checks failed`, error);
+                ui.notifications?.error?.("HarnMaster Action Options could not complete Combat Fatigue checks. See the console for details.");
+            }
         }
         try {
             const clearedSelectionCount = hiddenActionSelections.size;
@@ -3977,6 +4027,29 @@ async function processActionOptionTurn(
     }
 
     if (!combatantOverride && isChooseFailedActionOptionActor(actor)) {
+        if (!loseActionOnFailedInitiativeEnabled()) {
+            // Initiative testing is disabled, but Action Option selections should
+            // still be revealed at the normal Failed Action Options phase.
+            const batchKey = `${combat.id}:${Number(combat.round ?? 0)}:batch-initiative-disabled`;
+            if (processedCombatTurns.has(batchKey)) return;
+            processedCombatTurns.add(batchKey);
+            const eligible = [...(combat.combatants ?? [])].filter(entry =>
+                entry.actor && !isActionOptionControlActor(entry.actor) && !entry.defeated
+            );
+            for (const entry of eligible) {
+                const entryTokenDocument = await getCombatantTokenDocument(entry);
+                const storedSelection = getStoredActionSelection(entry.actor.uuid);
+                if (!entryTokenDocument || !canvas?.scene || !storedSelection?.selection?.options?.length) continue;
+                try {
+                    await removeConcealedActionMarker(entryTokenDocument.uuid, canvas.scene);
+                    await createRevealedActionOptionToken(entryTokenDocument, storedSelection.selection, canvas.scene);
+                } catch (error) {
+                    console.error(`${MODULE_ID} | Could not reveal Action Option graphics with Initiative testing disabled`, error);
+                }
+            }
+            console.log(`${MODULE_ID} | Initiative tests disabled; revealed selected Action Options for ${eligible.length} eligible combatant(s) at the normal phase.`);
+            return;
+        }
         const batchKey = `${combat.id}:${Number(combat.round ?? 0)}:batch-initiative`;
         if (processedCombatTurns.has(batchKey)) return;
         processedCombatTurns.add(batchKey);
@@ -4316,9 +4389,22 @@ Hooks.on(
             return;
         }
 
-        void processActionOptionTurn(
-            combat
-        );
+        /*
+         * Recovery safeguard: ensure both module control Combatants remain
+         * present in this Combat whenever its turn/round advances. This is
+         * intentionally independent of the Initiative setting.
+         */
+        void (async () => {
+            try {
+                await ensureChooseActionOptionsCombatant(combat);
+                await ensureChooseFailedActionOptionCombatant(combat);
+            } catch (error) {
+                console.error(`${MODULE_ID} | Could not restore control combatants during combat progression`, error);
+                ui.notifications?.error?.("HarnMaster Action Options could not restore its control combatants. See the console for details.");
+                return;
+            }
+            await processActionOptionTurn(combat);
+        })();
     }
 );
 
@@ -4352,6 +4438,7 @@ function getActionOptionsAllowedForCurrentContext() {
         isChooseFailedActionOptionActor(currentActor) ||
         currentActorName === CHOOSE_FAILED_ACTION_OPTION_ACTOR_NAME
     ) {
+        if (!loseActionOnFailedInitiativeEnabled()) return new Set();
         return new Set([
             "rest", "pass", "walk", "rise", "grope", "reload", "esoteric-attack", "prepare-for-initiative",
             "mounted-rest", "mounted-pass", "mount-dismount", "mounted-walk", "mounted-reload"
@@ -5022,9 +5109,12 @@ Hooks.on("canvasReady", async () => {
     const missileMarkerTiles = scene.tiles?.filter(tile =>
         Boolean(tile.getFlag(MODULE_ID, "missileWeaponStatusMarker")?.tokenUuid)
     ) ?? [];
-    const missedInitiativeTiles = scene.tiles?.filter(tile =>
+    const missedInitiativeTiles = loseActionOnFailedInitiativeEnabled() ? (scene.tiles?.filter(tile =>
         Boolean(tile.getFlag(MODULE_ID, MISSED_INITIATIVE_MARKER_FLAG)?.tokenUuid)
-    ) ?? [];
+    ) ?? []) : [];
+    if (!loseActionOnFailedInitiativeEnabled()) {
+        await removeAllMissedInitiativeMarkers(scene);
+    }
 
     const tokenUuids = [...new Set([
         ...missileMarkerTiles.map(tile =>
